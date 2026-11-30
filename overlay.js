@@ -3,7 +3,7 @@
 
     if (window.geminyzerOverlay) return;
 
-    const OVERLAY_BUILD = '3.29';
+    const OVERLAY_BUILD = '3.30';
     // Logged on every page of a supported site, before anything else can fail.
     // If this line is missing from the console, the script isn't being injected
     // at all (stale extension, or the page isn't in the manifest's match list)
@@ -598,12 +598,20 @@
         setupStorageListener() {
             const browserAPI = (typeof browser !== 'undefined') ? browser : chrome;
             if (browserAPI && browserAPI.storage && browserAPI.storage.onChanged) {
-                // Debounce storage listener so rapid writes during draw animations don't
-                // trigger a full processKenoData rebuild on every single storage event.
-                const debounceTime = window.location.href.includes('rainbet.com') ? 600 : 500;
-
-                const debouncedListener = this.debounce((changes, area) => {
-                    if (area !== 'local') return;
+                // The background writes ~500ms after the bet response, which is
+                // while the game is still drawing numbers. Repainting the overlay
+                // then competes with the draw for the main thread, so hold the
+                // update until the draw is over. Changes are merged and applied
+                // once per window: a plain debounce would never fire during fast
+                // autobet, because each bet would reset it.
+                const holdMs = 1500;
+                let pending = null;
+                let timer = null;
+                const flush = () => {
+                    timer = null;
+                    const changes = pending;
+                    pending = null;
+                    if (!changes) return;
                     if (changes.kenoTotalBets) {
                         this.data.kenoStats.lifetimeBets =
                             changes.kenoTotalBets.newValue?.[`${this.storageOrigin}-keno-session`] ?? 0;
@@ -611,7 +619,12 @@
                     if (changes.kenoResults) {
                         this.processKenoData(changes.kenoResults.newValue);
                     }
-                }, debounceTime);
+                };
+                const debouncedListener = (changes, area) => {
+                    if (area !== 'local' || (!changes.kenoResults && !changes.kenoTotalBets)) return;
+                    pending = Object.assign(pending || {}, changes);
+                    if (!timer) timer = setTimeout(flush, holdMs);
+                };
 
                 if (!this.storageListenerAdded) {
                     browserAPI.storage.onChanged.addListener(debouncedListener);
@@ -921,13 +934,29 @@
             return scores;
         }
 
+        // Replace a panel's markup only when it changed. Per-bet renders used to
+        // rewrite every panel even when nothing moved, and each rewrite is a
+        // burst of mutation records the casino's page-wide observers process
+        // mid-draw. firstChild guards against the panel having been rewritten
+        // elsewhere since our last write. Returns true when it wrote.
+        _setHTML(el, html) {
+            if (el._vxHTML === html && el.firstChild === el._vxFirst) return false;
+            el.innerHTML = html;
+            el._vxHTML = html;
+            el._vxFirst = el.firstChild;
+            return true;
+        }
+
         refreshMomentumArrows() {
             if (!this.heatmapCells || !this.heatmapCells.length || !this._momentum) return;
             for (let i = 0; i < this.heatmapCells.length; i++) {
-                const slot = this.heatmapCells[i]?.momSlot;
+                const cached = this.heatmapCells[i];
+                const slot = cached?.momSlot;
                 if (!slot) continue;
-                const st = this._momentum[i + 1];
-                slot.innerHTML = (st && st !== 'flat') ? this.momentumIcon(st) : '';
+                const st = this._momentum[i + 1] || 'flat';
+                if (cached.momState === st) continue;
+                slot.innerHTML = st !== 'flat' ? this.momentumIcon(st) : '';
+                cached.momState = st;
             }
         }
 
@@ -1020,7 +1049,7 @@
                     : 'Net profit on real-money bets: stake × (multiplier − 1), summed. Free ($0) bets are excluded.'
             };
             const plFormatted = hasPaid ? fmtMoney(plStat.pl, plStat.cur, { compact: true }) : '—';
-            el.innerHTML = `
+            if (!this._setHTML(el, `
                 <div class="vx-stat-item" title="${tip.bets}">
                     <span class="vx-stat-num">${bets.toLocaleString()}</span>
                     <span class="vx-stat-txt">BETS</span>
@@ -1037,7 +1066,7 @@
                     <span class="vx-stat-num ${hasPaid ? plCls : ''}">${plFormatted}</span>
                     <span class="vx-stat-txt">P/L</span>
                 </div>
-            `;
+            `)) return;
         }
 
         // Top co-occurring number trios from recent draws. Strength is each trio's
@@ -1254,8 +1283,8 @@
             } else {
                 const res = this.computeHotGroups(size);
                 if (!res.ready) {
-                    el.innerHTML = this._hotGroupsShell(sizePills, tabs, favOnly) +
-                        `<div class="vx-combos-empty">Need ${Math.max(15, size * 3)}+ draws for ${size}-groups — keep playing.</div>`;
+                    if (!this._setHTML(el, this._hotGroupsShell(sizePills, tabs, favOnly) +
+                        `<div class="vx-combos-empty">Need ${Math.max(15, size * 3)}+ draws for ${size}-groups — keep playing.</div>`)) return;
                     this.wireHotCombos();
                     return;
                 }
@@ -1312,8 +1341,8 @@
                 ? `<div class="vx-combos-hint">Few repeating ${size}-groups yet — keep playing to see distinct trends.</div>`
                 : '';
 
-            el.innerHTML = this._hotGroupsShell(sizePills, tabs, favOnly) + head +
-                (groups.length ? rows + hint : empty);
+            if (!this._setHTML(el, this._hotGroupsShell(sizePills, tabs, favOnly) + head +
+                (groups.length ? rows + hint : empty))) return;
 
             this.wireHotCombos();
         }
@@ -1510,8 +1539,8 @@
             const map = this.computeComboHistory();
             let combos = Object.values(map);
             if (!combos.length) {
-                el.innerHTML = `<div class="vx-combos-head"><span class="vx-section-title">Combo history</span></div>
-                    <div class="vx-combos-empty">No combos played yet on this site.</div>`;
+                if (!this._setHTML(el, `<div class="vx-combos-head"><span class="vx-section-title">Combo history</span></div>
+                    <div class="vx-combos-empty">No combos played yet on this site.</div>`)) return;
                 return;
             }
             // Most recently played first, cap to 8.
@@ -1541,7 +1570,7 @@
                             <div class="vx-chdetail" hidden></div>
                         </div>`;
             }).join('');
-            el.innerHTML = `<div class="vx-combos-head"><span class="vx-section-title">Combo history</span><span class="vx-chcount">${Object.keys(map).length}</span></div>${rows}`;
+            if (!this._setHTML(el, `<div class="vx-combos-head"><span class="vx-section-title">Combo history</span><span class="vx-chcount">${Object.keys(map).length}</span></div>${rows}`)) return;
             el.querySelectorAll('.vx-chrow').forEach(row => {
                 const nums = (row.dataset.comboNumbers || '').split(',').map(Number).filter(Boolean);
                 row.onclick = () => { if (nums.length) this.applyCombo(nums); };
@@ -1754,7 +1783,7 @@
                 ? activeNums.join(', ')
                 : 'Need more draws to analyze.';
 
-            el.innerHTML = `
+            if (!this._setHTML(el, `
                 <div class="vx-combos-head"><span class="vx-section-title">SMART PICKER</span></div>
                 <div class="vx-sp-row1">
                     <button class="vx-sp-btn ${view === 'pattern' ? 'on' : ''}" data-spview="pattern" title="${tabTips.pattern}">
@@ -1779,7 +1808,7 @@
                     <div class="vx-sp-col"><span class="vx-sp-k">BETS</span><span class="vx-sp-v">${stats ? stats.plays : '0'}</span></div>
                     <div class="vx-sp-col"><span class="vx-sp-k">GAP</span><span class="vx-sp-v ${gapClass}">${gapText}</span></div>
                     <div class="vx-sp-col"><span class="vx-sp-k">P/L</span><span class="vx-sp-v ${plClass}">${plText}</span></div>
-                </div>`;
+                </div>`)) return;
 
             el.querySelectorAll('.vx-sp-btn').forEach(b => b.onclick = () => {
                 this.smartPickView = b.dataset.spview;
@@ -2607,12 +2636,12 @@
             const el = this.overlay?.querySelector('#overlay-keno-payouts');
             if (!el) return;
             // 56-number Extreme runs a different table; don't show a wrong one.
-            if (this.numberCount !== 40) { el.innerHTML = ''; return; }
+            if (this.numberCount !== 40) { this._setHTML(el, ''); return; }
             const picks = (this.currentSelectedCombo?.length)
                 || this.data.selectedNumbers?.size || 0;
             if (!picks || picks < 1 || picks > 10) {
-                el.innerHTML = `<div class="vx-combos-head"><span class="vx-section-title">Payouts</span></div>
-                    <div class="vx-combos-empty">Pick 1-10 numbers to see what they pay.</div>`;
+                if (!this._setHTML(el, `<div class="vx-combos-head"><span class="vx-section-title">Payouts</span></div>
+                    <div class="vx-combos-empty">Pick 1-10 numbers to see what they pay.</div>`)) return;
                 return;
             }
             const open = !!this.kenoPayoutsOpen;
@@ -2625,7 +2654,7 @@
                     <span class="vx-mpaymax">all ${picks} · 1 in ${oneIn.toLocaleString()}</span>
                     <span class="vx-mcar">${open ? '▲' : '▼'}</span>
                 </div>`;
-            if (!open) { el.innerHTML = head; this._wireKenoPayouts(); return; }
+            if (!open) { if (!this._setHTML(el, head)) return; this._wireKenoPayouts(); return; }
 
             // Only show hit counts some risk level actually pays for.
             const cols = [];
@@ -2645,9 +2674,9 @@
                     + `<span class="vx-kpcell vx-kpev">${(st.ev * 100).toFixed(1)}%</span>`
                     + `<span class="vx-kpcell vx-kpev">${st.sd.toFixed(1)}</span></div>`;
             }).join('');
-            el.innerHTML = head
+            if (!this._setHTML(el, head
                 + `<div class="vx-kpwrap"><div class="vx-kptable">${header}${rows}</div></div>`
-                + `<div class="vx-kpnote">Columns are hits. RTP is near-identical across rows — risk changes the spread, not the edge, and never the odds of hitting.</div>`;
+                + `<div class="vx-kpnote">Columns are hits. RTP is near-identical across rows — risk changes the spread, not the edge, and never the odds of hitting.</div>`)) return;
             this._wireKenoPayouts();
         }
 
@@ -5394,12 +5423,20 @@
                 const occurrences = hotNumbers[i];
                 const cached = this.heatmapCells[i];
 
-                cached.countSpan.textContent = occurrences;
-                cached.cell.title = `#${i + 1} · heat ${heatScores[i + 1]}/100 · drawn ${occurrences}× in last 1000`;
+                // Write only what changed. Every DOM write is a mutation record
+                // that the casino's own page-wide observers (analytics, chat
+                // widgets, the app) have to process, and this runs every bet.
+                const countText = String(occurrences);
+                if (cached.countText !== countText) { cached.countSpan.textContent = countText; cached.countText = countText; }
+                const title = `#${i + 1} · heat ${heatScores[i + 1]}/100 · drawn ${occurrences}× in last 1000`;
+                if (cached.title !== title) { cached.cell.title = title; cached.title = title; }
 
                 if (cached.momSlot) {
-                    const state = this._momentum ? this._momentum[i + 1] : 'flat';
-                    cached.momSlot.innerHTML = (state && state !== 'flat') ? this.momentumIcon(state) : '';
+                    const state = (this._momentum ? this._momentum[i + 1] : 'flat') || 'flat';
+                    if (cached.momState !== state) {
+                        cached.momSlot.innerHTML = state !== 'flat' ? this.momentumIcon(state) : '';
+                        cached.momState = state;
+                    }
                 }
 
                 let style;
@@ -5410,7 +5447,8 @@
                 } else {
                     style = heatStyle(average > 0 ? occurrences / average : 1, maxAbove, maxBelow);
                 }
-                Object.assign(cached.cell.style, style);
+                const cs = cached.cell.style;
+                for (const k in style) if (cs[k] !== style[k]) cs[k] = style[k];
             }
         }
 
@@ -5734,15 +5772,12 @@
         }
 
         syncSelectionUI(numbers = []) {
+            // Toggle in one pass so cells that stay selected aren't removed and
+            // re-added (two class mutations each, every bet).
+            const want = new Set(numbers.map(Number));
             this.overlay.querySelectorAll('[data-number]').forEach(el => {
-                el.classList.remove('selected');
+                el.classList.toggle('selected', want.has(Number(el.dataset.number)));
             });
-            if (numbers.length > 0) {
-                numbers.forEach(num => {
-                    const el = this.overlay.querySelector(`[data-number="${num}"]`);
-                    if (el) el.classList.add('selected');
-                });
-            }
         }
 
         clickElement(element) {
