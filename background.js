@@ -127,6 +127,13 @@ let lastKenoStrategy = {};
   let stateIsLoaded = (async () => {
     try {
       const result = await browser.storage.local.get(null);
+      // Older builds persisted the derived correlation maps; drop them so they
+      // stop costing storage space and load time.
+      const stale = ['kenoCorrelations', 'kenoLastOccurrences', 'kenoLastSeen'].filter(k => k in result);
+      if (stale.length) {
+        stale.forEach(k => delete result[k]);
+        browser.storage.local.remove(stale).catch(() => {});
+      }
       Object.keys(result).forEach(k => rememberSaved(k, result[k]));
       state = { ...state, ...result };
       migrateWinnaOrigins();
@@ -271,7 +278,20 @@ let lastKenoStrategy = {};
             break;
           }
           const totalBets = state.kenoTotalBets[siteKey] || 0;
-          const result = getCorrelationsWithBetsSince(siteKey, totalBets);
+          const full = getCorrelationsWithBetsSince(siteKey, totalBets);
+          // The overlay only reads combos seen 3+ times that landed in the
+          // last 5 draws (Anti-Pattern). Sending all ~10k combos plus their
+          // interval lists cost a large structured clone in the page every 5s.
+          const result = { correlations: {}, betsSinceDrop: {}, totalBets: full.totalBets };
+          Object.keys(full.correlations || {}).forEach(size => {
+            const C = full.correlations[size] || {};
+            const S = full.betsSinceDrop?.[size] || {};
+            const c = result.correlations[size] = {};
+            const b = result.betsSinceDrop[size] = {};
+            for (const combo in C) {
+              if (C[combo] > 2 && S[combo] < 5) { c[combo] = C[combo]; b[combo] = S[combo]; }
+            }
+          });
           sendResponse({ type: 'CORRELATIONS_RESULT', result });
           break;
 
@@ -1503,9 +1523,15 @@ let lastKenoStrategy = {};
     'comboFavorites',
     'vantedge_github_token', 'vantedge_gist_id', 'vantedge_last_sync'
   ];
+  // Derived from kenoResults on demand (ANALYZE_CORRELATIONS) and read by
+  // nothing else. Persisting them wrote ~600KB on nearly every bet, and
+  // storage.onChanged delivers old+new copies of every written key into each
+  // casino tab, where deserialising them stalled the page.
+  const MEMORY_ONLY_KEYS = ['kenoCorrelations', 'kenoLastOccurrences', 'kenoLastSeen'];
   function persistableState() {
     const payload = { ...state };
     OVERLAY_OWNED_KEYS.forEach(k => delete payload[k]);
+    MEMORY_ONLY_KEYS.forEach(k => delete payload[k]);
     return payload;
   }
 

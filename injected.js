@@ -127,7 +127,7 @@
 
         xhr.open = function (method, url, ...args) {
             this._method = method;
-            this._url = url;
+            this._url = String(url);
             return originalOpen.apply(this, [method, url, ...args]);
         };
 
@@ -178,8 +178,9 @@
 
     const originalFetch = window.fetch;
     window.fetch = cloak(function fetch(input, init = {}) {
-        const url = typeof input === 'string' ? input : input.url;
-        const method = init.method || 'GET';
+        // input can be a string, a Request or a URL object (no .url).
+        const url = typeof input === 'string' ? input : (input?.url || String(input));
+        const method = init?.method || input?.method || 'GET';
 
         // Log ALL POST requests on BetFury to find game API
         if (site.includes('betfury.com') && method === 'POST') {
