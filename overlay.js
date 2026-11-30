@@ -3,7 +3,7 @@
 
     if (window.geminyzerOverlay) return;
 
-    const OVERLAY_BUILD = '3.28';
+    const OVERLAY_BUILD = '3.29';
     // Logged on every page of a supported site, before anything else can fail.
     // If this line is missing from the console, the script isn't being injected
     // at all (stale extension, or the page isn't in the manifest's match list)
@@ -1063,7 +1063,6 @@
         _kSubsets(arr, k, cb) {
             const n = arr.length;
             if (k > n) return;
-            const pick = new Array(k);
             const rec = (start, depth) => {
                 if (depth === k) { cb(pick.slice()); return; }
                 for (let i = start; i <= n - (k - depth); i++) {
@@ -1079,36 +1078,68 @@
         computeHotGroups(k, limit = 200) {
             const N = this.numberCount;
             const draws = this.getRecentDraws(limit);
-            const cacheKey = `${k}:${draws.length}`;
-            if (this._hotGroupCache && this._hotGroupCache.key === cacheKey) {
-                return this._hotGroupCache.result;
+            // One entry per (k, limit): renderHotCombos, patternScores and
+            // pairsPick ask for different sizes, and a single shared slot made
+            // each evict the others, so every bet rebuilt all of them. The newest
+            // bet id is in the key because draws.length stops changing once the
+            // window is full, which left the old key serving stale groups.
+            const newest = this._validBets?.[0];
+            const cacheKey = `${draws.length}:${N}:${newest?.id ?? ''}:${this.data.kenoStats.totalBets}`;
+            const slot = `${k}:${limit}`;
+            if (!this._hotGroupCache || this._hotGroupCache.key !== cacheKey) {
+                this._hotGroupCache = { key: cacheKey, bySlot: Object.create(null) };
             }
+            const cached = this._hotGroupCache.bySlot[slot];
+            if (cached) return cached;
             const minGames = Math.max(15, k * 3);
             if (draws.length < minGames) {
                 const r = { groups: [], draws: draws.length, ready: false };
-                this._hotGroupCache = { key: cacheKey, result: r };
+                this._hotGroupCache.bySlot[slot] = r;
                 return r;
             }
-            const stat = Object.create(null);
+            // Key each subset by a bitmask (bit n-1 for number n), held as a
+            // double: sums of powers of two stay exact up to 2^53. Numeric Map
+            // keys avoid building and hashing a "1-2-3" string per subset, which
+            // was most of the cost. Rainbet Extreme (56 numbers) doesn't fit, so
+            // it keeps string keys.
+            const useStr = N > 52;
+            const bit = this._hgBits || (this._hgBits = Array.from({ length: 52 }, (_, i) => Math.pow(2, i)));
+            const stat = new Map();
             let dpg = 0;
             const shortWindow = Math.min(35, draws.length);
+            const u = [];
 
             for (let idx = 0; idx < draws.length; idx++) {
-                const u = [...new Set(draws[idx])].filter(n => n >= 1 && n <= N).sort((a, b) => a - b);
+                const d = draws[idx];
+                u.length = 0;
+                for (let j = 0; j < d.length; j++) {
+                    const n = d[j];
+                    if (n >= 1 && n <= N && !u.includes(n)) u.push(n);
+                }
+                u.sort((a, b) => a - b);
                 if (u.length > dpg) dpg = u.length;
                 if (u.length < k) continue;
-                this._kSubsets(u, k, (sub) => {
-                    const key = sub.join('-');
-                    let s = stat[key];
-                    if (!s) {
-                        stat[key] = { count: 1, minIdx: idx, maxIdx: idx, recentCount: idx < shortWindow ? 1 : 0 };
-                    } else {
-                        s.count++;
-                        if (idx < s.minIdx) s.minIdx = idx;
-                        if (idx > s.maxIdx) s.maxIdx = idx;
-                        if (idx < shortWindow) s.recentCount = (s.recentCount || 0) + 1;
+                const recent = idx < shortWindow ? 1 : 0;
+                const n = u.length;
+                const rec = (start, depth, mask) => {
+                    if (depth === k) {
+                        const s = stat.get(mask);
+                        if (!s) {
+                            stat.set(mask, { count: 1, minIdx: idx, maxIdx: idx, recentCount: recent });
+                        } else {
+                            s.count++;
+                            if (idx > s.maxIdx) s.maxIdx = idx;
+                            s.recentCount += recent;
+                        }
+                        return;
                     }
-                });
+                    for (let i = start; i <= n - (k - depth); i++) {
+                        rec(i + 1, depth + 1, useStr
+                            ? (depth ? mask + '-' + u[i] : String(u[i]))
+                            : mask + bit[u[i] - 1]);
+                    }
+                };
+                rec(0, 0, useStr ? '' : 0);
             }
             this._drawnPerGame = dpg || 10;
             const expGap = this.expectedGroupGap(k);
@@ -1116,29 +1147,38 @@
             const expectedRecentHits = shortWindow * pGroup;
 
             let maxCount = 1;
-            for (const key in stat) if (stat[key].count > maxCount) maxCount = stat[key].count;
+            stat.forEach(s => { if (s.count > maxCount) maxCount = s.count; });
             const groups = [];
-            for (const key in stat) {
-                const s = stat[key];
-                if (k >= 3 && s.count < 2) continue; // singletons aren't a "group" for trios+
+            stat.forEach((s, mask) => {
+                if (k >= 3 && s.count < 2) return; // singletons aren't a "group" for trios+
+                let numbers;
+                if (useStr) {
+                    numbers = mask.split('-').map(Number);
+                } else {
+                    numbers = [];
+                    for (let b = 1, m = mask; m > 0; b++) {
+                        if (m % 2 === 1) { numbers.push(b); m -= 1; }
+                        m /= 2;
+                    }
+                }
                 const gap = s.minIdx; // draws since last full hit (0 = most recent)
                 const avgInterval = s.count > 1 ? Math.round((s.maxIdx - s.minIdx) / (s.count - 1)) : Math.round(expGap);
                 const gapRatio = expGap === Infinity ? 0 : gap / expGap;
-                
+
                 // Rising score: mid-burst moment when short-window hit rate beats expected binomial odds
-                const recentBurst = (s.recentCount || 0) / Math.max(0.1, expectedRecentHits);
+                const recentBurst = s.recentCount / Math.max(0.1, expectedRecentHits);
                 const risingScore = recentBurst * (1 / (gap + 1));
 
                 groups.push({
-                    numbers: key.split('-').map(Number), key,
+                    numbers, key: numbers.join('-'),
                     count: s.count, gap, avgInterval, gapRatio,
-                    recentCount: s.recentCount || 0,
+                    recentCount: s.recentCount,
                     risingScore,
                     heat: gapRatio * (s.count / maxCount)
                 });
-            }
+            });
             const r = { groups, draws: draws.length, maxCount, expGap, ready: true };
-            this._hotGroupCache = { key: cacheKey, result: r };
+            this._hotGroupCache.bySlot[slot] = r;
             return r;
         }
 
